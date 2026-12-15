@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>混响唱歌</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", sans-serif; background: #111; color: #f2f2f2; }
+  main { max-width: 560px; margin: 0 auto; padding: 16px 16px 40px; }
+  h1 { font-size: 22px; margin: 4px 0 12px; }
+  video { width: 100%; max-height: 260px; background: #000; border-radius: 12px; }
+  #lyrics { height: 180px; overflow-y: auto; text-align: center; padding: 70px 8px; margin: 12px 0; background: #1b1b1b; border-radius: 12px; scroll-behavior: smooth; }
+  #lyrics p { margin: 8px 0; color: #999; font-size: 16px; }
+  #lyrics p.on { color: #fff; font-size: 20px; font-weight: 700; }
+  #status { color: #aaa; font-size: 13px; text-align: center; min-height: 18px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+  button, label.file { flex: 1; min-width: 100px; padding: 12px 8px; border: 0; border-radius: 10px; background: #2c2c2e; color: #fff; font-size: 15px; text-align: center; cursor: pointer; }
+  button.primary { background: #0a84ff; }
+  button.recording { background: #ff453a; }
+  input[type=file] { display: none; }
+  .slider { display: flex; align-items: center; gap: 10px; margin: 10px 0; font-size: 14px; }
+  .slider span { width: 86px; }
+  .slider output { width: 44px; text-align: right; color: #aaa; }
+  .slider input { flex: 1; }
+  textarea { width: 100%; height: 90px; border-radius: 10px; border: 1px solid #333; background: #1b1b1b; color: #fff; padding: 10px; }
+  #result { display: none; margin-top: 14px; }
+  #result audio { width: 100%; }
+  #download { display: inline-block; margin-top: 10px; padding: 12px 18px; background: #30d158; color: #000; border-radius: 10px; text-decoration: none; font-weight: 700; }
+  .hint { color: #888; font-size: 12px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<main>
+  <h1>混响唱歌</h1>
+  <video id="media" controls playsinline></video>
+  <div id="lyrics"><p>导入 .lrc 歌词后，这里会同步滚动</p></div>
+  <p id="status">插上有线耳机，点“开启麦克风”开始</p>
+
+  <div class="row">
+    <button id="micBtn" class="primary">开启麦克风</button>
+    <button id="recBtn">开始录歌</button>
+  </div>
+  <div class="row">
+    <label class="file">导入伴奏/视频<input id="mediaFile" type="file" accept="audio/*,video/*"></label>
+    <label class="file">导入歌词<input id="lrcFile" type="file" accept=".lrc,.txt,text/plain"></label>
+  </div>
+
+  <div class="slider"><span>混响大小</span><input id="reverb" type="range" min="0" max="80" value="35"><output id="reverbOut">35</output></div>
+  <div class="slider"><span>房间大小</span><input id="room" type="range" min="5" max="40" value="22"><output id="roomOut">2.2秒</output></div>
+  <div class="slider"><span>回声</span><input id="echo" type="range" min="0" max="40" value="8"><output id="echoOut">8</output></div>
+  <div class="slider"><span>人声音量</span><input id="vocal" type="range" min="0" max="150" value="100"><output id="vocalOut">100</output></div>
+  <div class="slider"><span>伴奏音量</span><input id="acc" type="range" min="0" max="150" value="80"><output id="accOut">80</output></div>
+  <div class="slider"><span>歌词提前</span><input id="offset" type="range" min="-30" max="30" value="0"><output id="offsetOut">0.0秒</output></div>
+
+  <textarea id="paste" placeholder="也可以把 LRC 歌词粘贴到这里"></textarea>
+  <div class="row"><button id="pasteBtn">载入粘贴的歌词</button></div>
+
+  <div id="result">
+    <audio id="preview" controls></audio>
+    <a id="download" download="录歌.m4a">导出录歌</a>
+  </div>
+
+  <p class="hint">说明：网页版必须通过 HTTPS 网址打开才能使用麦克风；建议用有线耳机，蓝牙延迟明显。录歌会把带混响的人声和伴奏一起录下来导出。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const media = $('media'), statusEl = $('status');
+let ctx, master, vocalGain, accGain, dryGain, wetGain, convolver, delayNode, echoGain, recordDest;
+let micStream = null, mediaSource = null, recorder = null, chunks = [];
+let lyrics = [], currentIndex = -1;
+
+function setStatus(t) { statusEl.textContent = t; }
+
+function makeImpulse(seconds, decay) {
+  const rate = ctx.sampleRate, len = Math.floor(rate * seconds);
+  const buffer = ctx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+  }
+  return buffer;
+}
+
+function applySettings() {
+  $('reverbOut').textContent = $('reverb').value;
+  $('roomOut').textContent = ($('room').value / 10).toFixed(1) + '秒';
+  $('echoOut').textContent = $('echo').value;
+  $('vocalOut').textContent = $('vocal').value;
+  $('accOut').textContent = $('acc').value;
+  $('offsetOut').textContent = ($('offset').value / 10).toFixed(1) + '秒';
+  if (!ctx) return;
+  const wet = $('reverb').value / 100;
+  wetGain.gain.value = wet;
+  dryGain.gain.value = 1 - wet * 0.5;
+  echoGain.gain.value = $('echo').value / 100;
+  vocalGain.gain.value = $('vocal').value / 100;
+  accGain.gain.value = $('acc').value / 100;
+}
+['reverb','echo','vocal','acc','offset'].forEach(id => $(id).addEventListener('input', applySettings));
+$('room').addEventListener('change', () => {
+  applySettings();
+  if (ctx) convolver.buffer = makeImpulse($('room').value / 10, 2.6);
+});
+$('room').addEventListener('input', applySettings);
+
+async function startMic() {
+  if (micStream) { setStatus('麦克风已经开启'); return; }
+  try {
+    // 先在点击手势内同步请求麦克风，再建音频图，避免 iPhone Safari 不弹窗
+    const micPromise = navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    }).catch(() => navigator.mediaDevices.getUserMedia({ audio: true }));
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    micStream = await micPromise;
+    await ctx.resume();
+    master = ctx.createGain();
+    master.connect(ctx.destination);
+    recordDest = ctx.createMediaStreamDestination();
+    master.connect(recordDest);
+
+    vocalGain = ctx.createGain();
+    dryGain = ctx.createGain();
+    wetGain = ctx.createGain();
+    convolver = ctx.createConvolver();
+    convolver.buffer = makeImpulse($('room').value / 10, 2.6);
+    delayNode = ctx.createDelay(1);
+    delayNode.delayTime.value = 0.18;
+    echoGain = ctx.createGain();
+    const feedback = ctx.createGain();
+    feedback.gain.value = 0.18;
+
+    const mic = ctx.createMediaStreamSource(micStream);
+    mic.connect(vocalGain);
+    vocalGain.connect(dryGain); dryGain.connect(master);
+    vocalGain.connect(convolver); convolver.connect(wetGain); wetGain.connect(master);
+    vocalGain.connect(delayNode); delayNode.connect(echoGain); echoGain.connect(master);
+    delayNode.connect(feedback); feedback.connect(delayNode);
+
+    accGain = ctx.createGain();
+    if (!mediaSource) mediaSource = ctx.createMediaElementSource(media);
+    mediaSource.connect(accGain);
+    accGain.connect(master);
+
+    applySettings();
+    $('micBtn').textContent = '麦克风已开';
+    setStatus('麦克风已开启，唱一句听听混响（建议有线耳机）');
+  } catch (e) {
+    setStatus('麦克风开启失败：' + e.message + '（需要 HTTPS 网址并允许麦克风权限）');
+  }
+}
+$('micBtn').addEventListener('click', startMic);
+
+$('mediaFile').addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  media.src = URL.createObjectURL(file);
+  setStatus('已载入：' + file.name + '，点播放开始唱');
+});
+
+function parseLRC(text) {
+  const out = [];
+  text.split(/\r?\n/).forEach(line => {
+    const stamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    if (!stamps.length) return;
+    const words = line.replace(/\[[^\]]*\]/g, '').trim();
+    if (!words) return;
+    stamps.forEach(m => out.push({ time: (+m[1]) * 60 + (+m[2]), text: words }));
+  });
+  return out.sort((a, b) => a.time - b.time);
+}
+
+function loadLyrics(text) {
+  lyrics = parseLRC(text);
+  currentIndex = -1;
+  const box = $('lyrics');
+  box.innerHTML = lyrics.length
+    ? lyrics.map((l, i) => '<p id="line-' + i + '">' + l.text.replace(/</g, '&lt;') + '</p>').join('')
+    : '<p>歌词没读出来，确认是 .lrc 格式</p>';
+  setStatus(lyrics.length ? '歌词已载入，共 ' + lyrics.length + ' 行' : '歌词载入失败');
+}
+
+$('lrcFile').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (file) loadLyrics(await file.text());
+});
+$('pasteBtn').addEventListener('click', () => loadLyrics($('paste').value));
+
+media.addEventListener('timeupdate', () => {
+  if (!lyrics.length) return;
+  const t = media.currentTime + $('offset').value / 10;
+  let idx = -1;
+  for (let i = 0; i < lyrics.length; i++) { if (lyrics[i].time <= t) idx = i; else break; }
+  if (idx === currentIndex) return;
+  if (currentIndex >= 0) { const p = $('line-' + currentIndex); if (p) p.classList.remove('on'); }
+  currentIndex = idx;
+  if (idx >= 0) {
+    const el = $('line-' + idx);
+    if (el) { el.classList.add('on'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  }
+});
+
+$('recBtn').addEventListener('click', async () => {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  if (!micStream) { await startMic(); if (!micStream) return; }
+  const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
+  const mime = candidates.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  chunks = [];
+  recorder = new MediaRecorder(recordDest.stream, mime ? { mimeType: mime } : undefined);
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    const type = recorder.mimeType || 'audio/mp4';
+    const blob = new Blob(chunks, { type });
+    const url = URL.createObjectURL(blob);
+    $('preview').src = url;
+    const ext = type.includes('mp4') ? 'm4a' : 'webm';
+    const link = $('download');
+    link.href = url;
+    link.download = '录歌.' + ext;
+    $('result').style.display = 'block';
+    $('recBtn').textContent = '开始录歌';
+    $('recBtn').classList.remove('recording');
+    setStatus('录好了，点“导出录歌”保存');
+  };
+  recorder.start();
+  $('recBtn').textContent = '停止录歌';
+  $('recBtn').classList.add('recording');
+  setStatus('录歌中…唱完点“停止录歌”');
+});
+
+applySettings();
+</script>
+</body>
+</html>
